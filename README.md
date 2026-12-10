@@ -22,6 +22,51 @@ Asterisk is a web-based bookmark manager that helps you organize your bookmarks 
 - **Icon Support**: Custom icons for bookmarks stored locally (shared across instances)
 - **Local Data Storage**: All data saved locally in the `data` folder
 - **GUI Configuration**: Global and per-instance settings (sidebar width, search bar visibility, more later)
+- **Offline Mode**: Works without a connection to the server; changes made offline sync automatically once the server is reachable again
+
+## Offline Mode and Sync
+
+When served over `https://` (or `localhost`), Asterisk keeps working when the server can't be reached, e.g. on a laptop on a train:
+
+- **App**: a service worker (`sw.js`) stores the page, code, styles and all icons in the browser. Each instance is stored the first time it is opened while online.
+- **Data**: every instance keeps its own copy of the bookmarks in the browser (`localStorage`). Changes are saved there first and then pushed to the server; while offline they wait in the browser and are pushed as soon as the server answers again (on reconnect, when the tab becomes visible, and every 30 s).
+- **Conflicts**: the server numbers each saved version (`data/revisions.json`). If another device saved in the meantime, the browser merges both versions (`app/utils/SyncMerge.js`): every tab, group and bookmark has a stable `id`, edits to different items or fields are combined, additions on either side are kept, and a deletion wins unless the other side edited the item. Same field changed on both sides: this browser's value wins.
+- **Status**: a badge in the bottom-right corner shows *Offline*, *Syncing…* or *Not synced yet*; it is hidden when everything is synced.
+
+Existing bookmark files get `id`s added automatically on the first server start.
+
+## Installation (Docker)
+
+Asterisk runs as a Docker container (a zero-dependency Node.js server):
+
+```bash
+docker compose up -d --build
+```
+
+- **Data**: mounted at `/data` in the container (`DATA_DIR`); `compose.yaml` uses `/mnt/dietpi_userdata/appdata/asterisk/data` on the host. The folder must be writable by UID 1000 (the container's `node` user). Missing files are created on first start.
+- **Network**: `compose.yaml` publishes no port; it joins the `nginx-proxy-manager_default` network, and a reverse proxy forwards `https://<your host>/` to `http://asterisk:8666`. HTTPS is required for the offline mode. Don't enable proxy-side asset caching, or browsers get stale code after an update.
+- **Port**: `PORT` (default `8666`).
+- **Health check**: `GET /api/health` (also used by the image's `HEALTHCHECK`).
+- **No login**: the app has no authentication. If it is reachable from the internet, protect it at the proxy (e.g. an access list with a password).
+
+### Managing instances
+
+Instances are listed in `data/instances.json`:
+
+```json
+{ "instances": ["personal", "work"] }
+```
+
+Edit the file and restart the container (`docker compose restart`): instances are read at startup. Removing an instance from the list keeps its `bookmarks-{instance}.json`; delete that file by hand if it is no longer needed. Without `instances.json`, a single `default` instance is created.
+
+### Local development
+
+```bash
+node simple-server.js                          # http://localhost:8666/, data in ./data
+PORT=8777 DATA_DIR=/tmp/asterisk-data node simple-server.js
+```
+
+`localhost` counts as a secure origin, so the offline mode works there too.
 
 ## Data Storage
 
@@ -31,6 +76,7 @@ data/
 ├── config.json               # GUI settings: "global" section + one optional section per instance
 ├── bookmarks-personal.json  # Bookmark data for "personal" instance
 ├── bookmarks-work.json      # Bookmark data for "work" instance
+├── revisions.json           # Version number per instance (for offline sync)
 └── icons/                   # Shared icons for all instances
 ```
 
@@ -48,9 +94,9 @@ Current settings:
 | Key             | Type    | Default | Effect                          | Adjustable in GUI? |
 |-----------------|---------|---------|----------------------------------|---------------------|
 | `sidebarWidth`  | number  | `240`   | Width in pixels of the left tab panel | Yes — drag the thin handle on the sidebar's right edge |
-| `searchEnabled` | boolean | `true`  | Shows/hides the tab search box    | No — hand-edit `config.json` |
+| `searchEnabled` | boolean | `true`  | Shows/hides the tab search box    | Yes — Settings (gear icon, top right) |
 
-Dragging the sidebar handle saves the new width as an override for **that instance only** (via `POST /api/config`), leaving `global` and other instances untouched — the same precedence rule as hand-editing. `searchEnabled` still has no in-app control and must be hand-edited.
+Dragging the sidebar handle saves the new width as an override for **that instance only** (via `POST /api/config`), leaving `global` and other instances untouched — the same precedence rule as hand-editing. The Settings dialog saves `searchEnabled` the same way.
 
 Example — every instance gets a 240px sidebar, except `work` which gets 400px with search disabled:
 
@@ -65,36 +111,21 @@ Note: `global` is a reserved instance name (it can't be used for a real instance
 
 Changes take effect on browser reload — no server restart needed.
 
-## Installation
-
-1. Run `setup.ps1` to configure and start the bookmark manager (right-click → **Run with PowerShell**, or run `powershell -ExecutionPolicy Bypass -File setup.ps1` from a terminal):
-   - Installs Node.js via winget if it isn't already present (with confirmation)
-   - Prompts for instance names on first run (comma-separated, e.g., `personal,work`)
-   - Presents a menu to add/remove instances, enable/disable autostart, and start/stop the server
-2. Access the landing page at [http://localhost:8666/](http://localhost:8666/)
-3. Select an instance to open its bookmark manager
-
 ## URL Structure
 
-- `http://localhost:8666/` - Landing page listing all instances
-- `http://localhost:8666/personal/` - Personal bookmarks instance
-- `http://localhost:8666/work/` - Work bookmarks instance
-
-## Usage
-
-Run `setup.ps1` any time to manage the running installation via its menu:
-
-- **Stop/Start Server**: option `[4]` toggles the server on demand
-- **Remove Auto-start**: option `[3]` toggles autostart (implemented as a Windows Scheduled Task, `AsteriskBookmarkManager`, with automatic restart on crash)
-- **Add/Remove Instance**: options `[1]`/`[2]` merge new instances with existing ones, or unlist an instance (optionally deleting its data file)
+- `/` - Landing page listing all instances
+- `/personal/` - Personal bookmarks instance
+- `/work/` - Work bookmarks instance
+- `/api/health` - Health check
+- `/sw.js`, `/api/assets` - Service worker and the list of files it stores for offline use
 
 ## Technical Details
 
-- **Server Port**: 8666
-- **Data Format**: Local JSON file-based storage
-- **Platform**: Windows (PowerShell setup script)
+- **Server Port**: 8666 (`PORT`)
+- **Data Format**: JSON files in the data folder (`DATA_DIR`)
+- **Platform**: Docker (`node:22-alpine`); any machine with Node.js for development
 - **Web Interface**: Accessible via any modern web browser
-- **Reserved Instance Names**: `api`, `data`, `app`, `styles`, `images`, `icons` (cannot be used)
+- **Reserved Instance Names**: `api`, `data`, `app`, `styles`, `images`, `icons`, `global` (cannot be used)
 
 ## Limitations
 
@@ -102,15 +133,14 @@ Current limitations that may be improved in future versions:
 
 - **Manual Icon Management**: Icons must be downloaded manually and placed in the correct folder
 - **Limited Search Functionality**: When enabled, search only works for tabs, not for individual bookmarks
-- **Hand-Edited GUI Config**: No in-app settings panel yet — `config.json`/`config-{instance}.json` must be edited directly
-- **Windows Only**: Currently only supports Windows platform (PowerShell + Scheduled Task setup)
+- **Instances Edited by Hand**: Adding or removing an instance means editing `data/instances.json` and restarting the container
 - **Theme Options**: Only dark theme is available
 
 ## Getting Started
 
-1. Run `setup.ps1` and enter your instance names (e.g., `personal,work`)
-2. Open your browser and navigate to `http://localhost:8666/`
-3. Select an instance from the list
+1. Start the container (see Installation) and list your instances in `data/instances.json`
+2. Open your browser at the app's address
+3. Select an instance from the list (open each instance once while online to make it available offline)
 4. Start adding tabs, groups, and bookmarks
 5. Download icons from [Dashboard Icons](https://dashboardicons.com/icons) and place them in `data/icons/`
 6. Organize your bookmarks using drag-and-drop functionality

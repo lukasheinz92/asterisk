@@ -360,7 +360,11 @@ export default class BookmarkRenderer {
             if (modalManager.getIsEditing() && modalManager.getEditingData().type === 'bookmark') {
                 // Edit existing bookmark
                 const editData = modalManager.getEditingData();
-                this.manager.getCurrentTab().groups[editData.projectIndex].bookmarks[editData.systemIndex] = bookmark;
+                const bookmarks = this.manager.getCurrentTab().groups[editData.projectIndex].bookmarks;
+                // Keep the sync id so the edit is matched to the same bookmark on other devices
+                const previous = bookmarks[editData.systemIndex];
+                if (previous?.id) bookmark.id = previous.id;
+                bookmarks[editData.systemIndex] = bookmark;
             } else {
                 // Add new bookmark
                 const groupIndex = modalManager.getCurrentProjectIndex();

@@ -1,0 +1,19 @@
+services:
+  asterisk:
+    build: .
+    image: asterisk:local
+    container_name: asterisk
+    restart: unless-stopped
+    environment:
+      - TZ=Europe/Prague
+    volumes:
+      # instances.json, config.json, bookmarks-*.json, revisions.json, icons/
+      - /mnt/dietpi_userdata/appdata/asterisk/data:/data
+    # No published port: reached through nginx-proxy-manager (https is required
+    # for the offline mode - browsers only run service workers on https)
+    networks:
+      - nginx-proxy-manager_default
+
+networks:
+  nginx-proxy-manager_default:
+    external: true

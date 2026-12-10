@@ -11,7 +11,7 @@ pass missed. Don't shortcut it.
 
 ## 1. Read every file completely
 
-Read every file under `app/`, plus `simple-server.js`, `setup.ps1`,
+Read every file under `app/`, plus `simple-server.js`, `sw.js`,
 `index.html`, and `styles/main.css` in full - not excerpts. Partial reads
 miss the call site or CSS rule that proves something is (or isn't) actually
 used.

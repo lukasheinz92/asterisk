@@ -1,5 +1,22 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- Offline mode: a service worker stores the app and icons in the browser, and each instance keeps a local copy of its bookmarks. Changes made offline are queued and synced when the server is reachable again, with a three-way merge when another device saved in the meantime. A badge shows the sync state.
+- Docker support (`Dockerfile`, `compose.yaml`); `PORT` and `DATA_DIR` environment variables; `GET /api/health`.
+
+### Changed
+
+- Every tab, group and bookmark now has a stable `id` (added to existing files on first start). Saves carry the version they are based on; a stale save gets `409` with the current data instead of overwriting it.
+- Bookmark files are written atomically (temp file + rename).
+- SortableJS is bundled in `vendor/` instead of loaded from a CDN, so it also works offline.
+
+### Removed
+
+- `setup.ps1` (Windows install: Node.js via winget, Scheduled Task autostart, instance menu). Asterisk now runs in Docker; instances are edited in `data/instances.json`.
+
 ## 2026-07-30
 
 ### Security

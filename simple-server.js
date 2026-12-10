@@ -3,9 +3,17 @@ const http = require('http');
 const fs = require('fs').promises;
 const path = require('path');
 const url = require('url');
+const crypto = require('crypto');
 
-const PORT = 8666;
-const DATA_DIR = path.join(__dirname, 'data');
+// Both can be overridden for Docker (see Dockerfile / compose.yaml)
+const PORT = Number(process.env.PORT) || 8666;
+const DATA_DIR = process.env.DATA_DIR ? path.resolve(process.env.DATA_DIR) : path.join(__dirname, 'data');
+// Version number of each instance's bookmark file, bumped on every save. Lets a
+// client that was offline find out that another device saved in the meantime.
+const REVISIONS_FILE = path.join(DATA_DIR, 'revisions.json');
+// Static files the service worker stores for offline use (relative to __dirname)
+const ASSET_DIRS = ['app', 'styles', 'images', 'vendor'];
+const ASSET_FILES = ['app.js', 'favicon.ico'];
 const INSTANCES_FILE = path.join(DATA_DIR, 'instances.json');
 const OLD_DATA_FILE = path.join(DATA_DIR, 'bookmarks-data.json');
 const CONFIG_FILE = path.join(DATA_DIR, 'config.json');
@@ -102,6 +110,86 @@ async function readJsonSafe(filePath) {
     } catch {
         return {};
     }
+}
+
+// Write via a temp file + rename so a crash mid-write never leaves a half file
+async function writeFileAtomic(filePath, content) {
+    const tmp = filePath + '.tmp';
+    await fs.writeFile(tmp, content);
+    await fs.rename(tmp, filePath);
+}
+
+let revisions = {};
+
+async function loadRevisions() {
+    revisions = await readJsonSafe(REVISIONS_FILE);
+}
+
+async function bumpRevision(instanceName) {
+    revisions[instanceName] = (revisions[instanceName] || 0) + 1;
+    await writeFileAtomic(REVISIONS_FILE, JSON.stringify(revisions, null, 2));
+    return revisions[instanceName];
+}
+
+// Saves of one instance run one after another, so the rev check and the
+// write can't interleave between two requests.
+const instanceLocks = {};
+function withInstanceLock(instanceName, fn) {
+    const run = (instanceLocks[instanceName] || Promise.resolve()).then(fn, fn);
+    instanceLocks[instanceName] = run.catch(() => {});
+    return run;
+}
+
+// Every tab, group and bookmark gets a stable id - offline clients use it to
+// merge their changes with changes made elsewhere. Returns true if any was added.
+function ensureIds(doc) {
+    let changed = false;
+    for (const tab of doc?.tabs || []) {
+        if (!tab.id) { tab.id = crypto.randomUUID(); changed = true; }
+        for (const group of tab.groups || []) {
+            if (!group.id) { group.id = crypto.randomUUID(); changed = true; }
+            for (const bookmark of group.bookmarks || []) {
+                if (!bookmark.id) { bookmark.id = crypto.randomUUID(); changed = true; }
+            }
+        }
+    }
+    return changed;
+}
+
+// One-time upgrade of existing bookmark files: add ids where missing
+async function migrateIds() {
+    for (const name of instances) {
+        const file = getDataFilePath(name);
+        try {
+            const doc = JSON.parse(await fs.readFile(file, 'utf8'));
+            if (ensureIds(doc)) {
+                await writeFileAtomic(file, JSON.stringify(doc, null, 2));
+                await bumpRevision(name);
+                console.log(`Added sync ids to ${path.basename(file)}`);
+            }
+        } catch (error) {
+            if (error.code !== 'ENOENT') console.error(`Could not add ids to ${file}:`, error.message);
+        }
+    }
+}
+
+async function listAssets() {
+    const assets = [...ASSET_FILES];
+    async function walk(rel) {
+        let entries;
+        try {
+            entries = await fs.readdir(path.join(__dirname, rel), { withFileTypes: true });
+        } catch {
+            return;
+        }
+        for (const entry of entries) {
+            const child = rel + '/' + entry.name;
+            if (entry.isDirectory()) await walk(child);
+            else assets.push(child);
+        }
+    }
+    for (const dir of ASSET_DIRS) await walk(dir);
+    return assets;
 }
 
 // config.json holds a "global" section applied to all instances, plus one
@@ -310,9 +398,14 @@ async function handleBookmarkAPI(req, res, instanceName) {
             }
 
             // Load data
+            const revHeaders = {
+                'Content-Type': 'application/json',
+                'Cache-Control': 'no-store',
+                'X-Asterisk-Rev': String(revisions[instanceName] || 0)
+            };
             try {
                 const data = await fs.readFile(dataFile, 'utf8');
-                res.writeHead(200, { 'Content-Type': 'application/json' });
+                res.writeHead(200, revHeaders);
                 res.end(data);
             } catch (error) {
                 if (error.code === 'ENOENT') {
@@ -321,7 +414,7 @@ async function handleBookmarkAPI(req, res, instanceName) {
                         tabSortOrder: {},
                         tabs: []
                     };
-                    res.writeHead(200, { 'Content-Type': 'application/json' });
+                    res.writeHead(200, revHeaders);
                     res.end(JSON.stringify(defaultConfig));
                 } else {
                     throw error;
@@ -335,13 +428,39 @@ async function handleBookmarkAPI(req, res, instanceName) {
             req.on('end', async () => {
                 try {
                     const requestData = JSON.parse(body);
-                    const dataToSave = JSON.stringify(requestData.data, null, 2);
+                    if (!requestData.data || !Array.isArray(requestData.data.tabs)) {
+                        res.writeHead(400, { 'Content-Type': 'application/json' });
+                        res.end('{"error": "Invalid bookmark data"}');
+                        return;
+                    }
 
-                    await ensureDataDirectory();
-                    await fs.writeFile(dataFile, dataToSave);
+                    await withInstanceLock(instanceName, async () => {
+                        const currentRev = revisions[instanceName] || 0;
 
-                    res.writeHead(200, { 'Content-Type': 'application/json' });
-                    res.end('{"success": true}');
+                        // The client says which version its change is based on. If
+                        // someone else saved since, send back the current version so
+                        // the client can merge and retry. (Clients without baseRev,
+                        // i.e. older cached pages, overwrite as before.)
+                        if ('baseRev' in requestData && requestData.baseRev !== currentRev) {
+                            let current = { tabSortOrder: {}, tabs: [] };
+                            try {
+                                current = JSON.parse(await fs.readFile(dataFile, 'utf8'));
+                            } catch {
+                                // no file yet
+                            }
+                            res.writeHead(409, { 'Content-Type': 'application/json' });
+                            res.end(JSON.stringify({ rev: currentRev, data: current }));
+                            return;
+                        }
+
+                        ensureIds(requestData.data);
+                        await ensureDataDirectory();
+                        await writeFileAtomic(dataFile, JSON.stringify(requestData.data, null, 2));
+                        const rev = await bumpRevision(instanceName);
+
+                        res.writeHead(200, { 'Content-Type': 'application/json' });
+                        res.end(JSON.stringify({ success: true, rev }));
+                    });
                 } catch (error) {
                     res.writeHead(500, { 'Content-Type': 'application/json' });
                     res.end(`{"error": "${error.message}"}`);
@@ -505,6 +624,32 @@ const server = http.createServer(async (req, res) => {
         return;
     }
 
+    // Service worker: served from the root so it covers every instance
+    if (pathname === '/sw.js') {
+        try {
+            const data = await fs.readFile(path.join(__dirname, 'sw.js'));
+            res.writeHead(200, { 'Content-Type': 'application/javascript', 'Cache-Control': 'no-cache' });
+            res.end(data);
+        } catch {
+            res.writeHead(404, { 'Content-Type': 'text/plain' });
+            res.end('File not found');
+        }
+        return;
+    }
+
+    // List of static files the service worker stores for offline use
+    if (pathname === '/api/assets') {
+        res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+        res.end(JSON.stringify(await listAssets()));
+        return;
+    }
+
+    if (pathname === '/api/health') {
+        res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+        res.end(JSON.stringify({ status: 'ok', instances: instances.length }));
+        return;
+    }
+
     // Serve favicon.ico from root
     if (pathname === '/favicon.ico') {
         await serveFile(req, res, path.join(__dirname, 'favicon.ico'));
@@ -626,6 +771,10 @@ server.listen(PORT, async () => {
     // Load instances configuration
     await loadInstances();
 
+    // Save revisions + one-time id upgrade of existing bookmark files
+    await loadRevisions();
+    await migrateIds();
+
     console.log(`Server running at http://localhost:${PORT}/`);
     console.log('Available instances:');
     instances.forEach(name => {
@@ -634,10 +783,12 @@ server.listen(PORT, async () => {
 });
 
 // Graceful shutdown
-process.on('SIGINT', () => {
+const shutdown = () => {
     console.log('\nShutting down server...');
     server.close(() => {
         console.log('Server closed');
         process.exit(0);
     });
-});
+};
+process.on('SIGINT', shutdown);
+process.on('SIGTERM', shutdown); // docker stop

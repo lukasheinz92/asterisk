@@ -482,3 +482,45 @@ input[type="text"]:focus, input[type="url"]:focus, select:focus {
     font-size: 13px;
     z-index: 1002;
 }
+/* Sync status badge (app/ui/SyncStatus.js) - hidden while everything is synced */
+.sync-status {
+    position: fixed;
+    right: 16px;
+    bottom: 16px;
+    z-index: 1003;
+    display: none;
+    align-items: center;
+    gap: 8px;
+    padding: 8px 14px;
+    border-radius: 999px;
+    background: var(--card-bg);
+    color: var(--text-color);
+    font-size: 13px;
+    box-shadow: 0 2px 8px rgba(0, 0, 0, 0.4);
+    pointer-events: none;
+}
+
+.sync-status.visible {
+    display: flex;
+}
+
+.sync-status::before {
+    content: '';
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    background: var(--text-color);
+}
+
+.sync-status[data-state="offline"]::before,
+.sync-status[data-state="pending"]::before {
+    background: var(--warning-color);
+}
+
+.sync-status[data-state="syncing"]::before {
+    background: var(--accent-color);
+}
+
+.sync-status[data-state="synced"]::before {
+    background: var(--success-color);
+}

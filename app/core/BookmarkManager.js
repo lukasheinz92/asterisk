@@ -116,6 +116,11 @@ export default class BookmarkManager {
     }
 
     async loadDataFromFile() {
+        // Data changed from outside this page (another device, another tab,
+        // or merged offline edits): swap it in and re-render.
+        FileStorageManager.setCanApplyRemote(() => !this.modalManager.isAnyModalOpen());
+        FileStorageManager.onRemoteChange(doc => this.applyExternalData(doc));
+
         try {
             console.log('Loading data from file...');
             const savedData = await FileStorageManager.loadData();
@@ -137,6 +142,25 @@ export default class BookmarkManager {
         } catch (error) {
             console.error('Error loading data from file:', error);
             this.tabData = [];
+        }
+    }
+
+    applyExternalData(doc) {
+        const currentId = this.currentTab?.id;
+        const currentName = this.currentTab?.name;
+        this.tabData = doc?.tabs || [];
+        this.config.tabSortOrder = doc?.tabSortOrder || {};
+        this.tabManager.populateTabList();
+
+        const tab = this.tabData.find(t => currentId && t.id === currentId)
+            || this.tabData.find(t => t.name === currentName)
+            || this.tabData[0];
+        if (tab) {
+            this.showTabBookmarks(tab);
+        } else {
+            this.currentTab = null;
+            this.elements.tabTitle.textContent = 'No tabs available';
+            this.elements.bookmarkContainer.innerHTML = '';
         }
     }
 

@@ -1,0 +1,9 @@
+.git
+.claude
+.vscode
+data
+node_modules
+compose.yaml
+Dockerfile
+.dockerignore
+*.md
